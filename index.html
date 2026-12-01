@@ -661,8 +661,12 @@ const PWA_BOOTSTRAP_KEY='pwaBootstrap';
 const PWA_BACKEND_STORAGE_KEY='MCM_IMP_BACKEND_URL';
 
 window.addEventListener('load',async()=>{
+  // Preparar el Service Worker SIN bloquear la pantalla.
+  registerMcmServiceWorker().catch(err=>{
+    console.error('Service Worker:',err);
+  });
+
   try{
-    await registerMcmServiceWorker();
     await initOfflineStorage();
     await loadPwaBootstrap();
   }catch(err){
@@ -761,7 +765,7 @@ async function prewarmMcmOfflineShell(){
     base+'icon-512.png'
   ];
 
-  const cache=await caches.open('mcm-impulsion-pwa-v2-3');
+  const cache=await caches.open('mcm-impulsion-pwa-v2-6');
 
   for(const url of urls){
     try{
@@ -834,20 +838,9 @@ async function registerMcmServiceWorker(){
       controlled=await waitForController(10000);
     }
 
-    // En algunos Android/Chrome el primer load instala el SW pero no queda
-    // controlado hasta un reload. Hacemos UN único reload automático online.
-    if(!controlled && navigator.onLine){
-      const reloadKey='MCM_IMP_SW_CONTROL_RELOAD';
-
-      if(sessionStorage.getItem(reloadKey)!=='1'){
-        sessionStorage.setItem(reloadKey,'1');
-        location.reload();
-        return;
-      }
-    }
-
+    // Nunca recargar automáticamente: puede haber un control en curso.
+    // En la primera instalación, el usuario podrá cerrar y reabrir la PWA.
     if(navigator.serviceWorker.controller){
-      sessionStorage.removeItem('MCM_IMP_SW_CONTROL_RELOAD');
       setOfflineReadyUi('✓ Lista para abrir sin internet.',true);
       console.log('MCM Impulsión: PWA offline lista y controlada.');
     }else{
@@ -958,38 +951,66 @@ function jsonpRequest(params,timeoutMs=18000){
   });
 }
 
+function isValidImpPwaBootstrap_(data){
+  return Boolean(
+    data && typeof data==='object' &&
+    data.config && typeof data.config==='object' &&
+    Array.isArray(data.sections) &&
+    Array.isArray(data.equipment) &&
+    Array.isArray(data.fields) &&
+    data.options && typeof data.options==='object'
+  );
+}
+
+async function refreshImpPwaBootstrap_(){
+  if(!navigator.onLine)return;
+  try{
+    const response=await jsonpRequest({api:'bootstrap'},20000);
+    if(!response||response.ok!==true||!isValidImpPwaBootstrap_(response.data)){
+      throw Error('Configuración remota inválida.');
+    }
+    await offlineKvPut(PWA_BOOTSTRAP_KEY,response.data);
+    // Si ya hay un control abierto, NO actualizar el DOM: se podrían perder
+    // los valores capturados o la firma. Los cambios se verán al reabrir.
+  }catch(err){
+    console.warn('Actualización de configuración (se mantiene formulario):',err);
+  }
+}
+
 async function loadPwaBootstrap(){
   let cached=null;
 
   try{
     const row=await offlineKvGet(PWA_BOOTSTRAP_KEY);
-    cached=row&&row.value?row.value:null;
-  }catch(e){}
-
-  if(navigator.onLine){
-    try{
-      const response=await jsonpRequest({api:'bootstrap'},20000);
-
-      if(!response||response.ok!==true||!response.data){
-        throw Error(response&&response.message?response.message:'Respuesta de configuración inválida.');
-      }
-
-      await offlineKvPut(PWA_BOOTSTRAP_KEY,response.data);
-      initApp(response.data);
-      return;
-    }catch(err){
-      console.warn('Bootstrap remoto:',err);
-    }
+    cached=row&&isValidImpPwaBootstrap_(row.value)?row.value:null;
+  }catch(e){
+    console.warn('Caché PWA Impulsión:',e);
   }
 
+  // FAST START: abrir inmediatamente desde IndexedDB, tanto online como offline.
   if(cached){
     initApp(cached);
+    if(navigator.onLine){
+      // Lanza la actualización en segundo plano sin esperar la respuesta.
+      refreshImpPwaBootstrap_();
+    }
+    return;
+  }
+
+  // Solo la primera instalación necesita esperar al servidor.
+  if(navigator.onLine){
+    const response=await jsonpRequest({api:'bootstrap'},20000);
+    if(!response||response.ok!==true||!isValidImpPwaBootstrap_(response.data)){
+      throw Error(response&&response.message?response.message:'Respuesta de configuración inválida.');
+    }
+    await offlineKvPut(PWA_BOOTSTRAP_KEY,response.data);
+    initApp(response.data);
     return;
   }
 
   throw Error(
-    'Esta tablet todavía no tiene la aplicación preparada para uso offline. '+
-    'Conéctala a internet una vez, abre Equipos de Impulsión y espera a que cargue completamente.'
+    'Esta tablet aún no cuenta con configuración offline. '+
+    'Conéctala a internet una vez y abre Impulsión para completar la preparación.'
   );
 }
 
@@ -1800,6 +1821,14 @@ async function queryRoundSyncStatus(clientControlId){
   );
 }
 
+function kickImpulsionReviewNotice_(clientControlId){
+  if(!navigator.onLine||!clientControlId) return;
+  // Aviso sin bloqueo; el activador del servidor reintenta fallos.
+  jsonpRequest({api:'notifyReview',clientControlId:clientControlId},23000)
+    .then(result=>console.log('Aviso de revisión:',result))
+    .catch(err=>console.warn('Aviso diferido al activador:',err));
+}
+
 async function saveRoundPromise(payload){
   if(!navigator.onLine){
     throw Error('Sin conexión.');
@@ -1834,6 +1863,7 @@ async function saveRoundPromise(payload){
         return {
           ok:true,
           duplicate:Boolean(status.duplicate),
+          pendingReview:Boolean(status.pendingReview),
           roundId:status.roundId||'',
           controlNumber:status.controlNumber||'',
           count:Number(status.count||payload.equipment.length||0),
@@ -1879,6 +1909,7 @@ async function syncPendingControls(){
 
         const result=await saveRoundPromise(entry.payload);
         await offlineQueueDelete(entry.id);
+        if(result&&result.pendingReview) kickImpulsionReviewNotice_(entry.payload.clientControlId);
 
         console.log(
           'Control pendiente sincronizado:',
@@ -2867,6 +2898,7 @@ async function submitControl(){
 
   saveRoundPromise(p)
     .then(async r=>{
+      if(r && r.pendingReview) kickImpulsionReviewNotice_(p.clientControlId);
       try{
         await offlineKvDelete(OFFLINE_DRAFT_KEY);
       }catch(e){}
